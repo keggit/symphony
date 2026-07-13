@@ -1,5 +1,5 @@
 defmodule SymphonyElixir.CLITest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias SymphonyElixir.CLI
 
@@ -98,6 +98,31 @@ defmodule SymphonyElixir.CLITest do
     assert expanded_path == Path.expand("tmp/custom-logs")
   end
 
+  test "runtime logs root also configures worker status discovery" do
+    logs_root = Path.expand("tmp/runtime-logs")
+    previous_logs_root = Application.get_env(:symphony_elixir, :logs_root)
+    previous_log_file = Application.get_env(:symphony_elixir, :log_file)
+
+    on_exit(fn ->
+      restore_application_env(:logs_root, previous_logs_root)
+      restore_application_env(:log_file, previous_log_file)
+    end)
+
+    assert {:error, message} =
+             CLI.evaluate([
+               @ack_flag,
+               "--logs-root",
+               logs_root,
+               "missing-workflow-for-logs-root-test.md"
+             ])
+
+    assert message =~ "Workflow file not found:"
+    assert Application.get_env(:symphony_elixir, :logs_root) == logs_root
+
+    assert Application.get_env(:symphony_elixir, :log_file) ==
+             SymphonyElixir.LogFile.default_log_file(logs_root)
+  end
+
   test "returns not found when workflow file does not exist" do
     deps = %{
       file_regular?: fn _path -> false end,
@@ -136,4 +161,7 @@ defmodule SymphonyElixir.CLITest do
 
     assert :ok = CLI.evaluate([@ack_flag, "WORKFLOW.md"], deps)
   end
+
+  defp restore_application_env(key, nil), do: Application.delete_env(:symphony_elixir, key)
+  defp restore_application_env(key, value), do: Application.put_env(:symphony_elixir, key, value)
 end
