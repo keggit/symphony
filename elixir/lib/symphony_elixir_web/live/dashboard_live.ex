@@ -29,7 +29,13 @@ defmodule SymphonyElixirWeb.DashboardLive do
   @impl true
   def handle_info(:runtime_tick, socket) do
     schedule_runtime_tick()
-    {:noreply, assign(socket, :now, DateTime.utc_now())}
+    payload = load_payload()
+
+    {:noreply,
+     socket
+     |> assign(:payload, payload)
+     |> assign(:selected_issue_id, retained_selected_issue_id(payload, socket.assigns[:selected_issue_id]))
+     |> assign(:now, DateTime.utc_now())}
   end
 
   @impl true
@@ -124,6 +130,107 @@ defmodule SymphonyElixirWeb.DashboardLive do
             <p class="metric-value numeric"><%= format_runtime_seconds(total_runtime_seconds(@payload, @now)) %></p>
             <p class="metric-detail">Total Codex runtime across completed and active sessions.</p>
           </article>
+        </section>
+
+        <section class="section-card campaign-section">
+          <div class="section-header">
+            <div>
+              <p class="detail-kicker">Control plane</p>
+              <h2 class="section-title">Recurring campaigns</h2>
+              <p class="section-copy">Upcoming autonomous work, admission gates, and release conditions.</p>
+            </div>
+            <%= if @payload.campaigns.available do %>
+              <span class="snapshot-age mono">Snapshot <%= @payload.campaigns.updated_at || "n/a" %></span>
+            <% end %>
+          </div>
+
+          <%= if @payload.campaigns.available do %>
+            <div class="campaign-summary-grid">
+              <div class="campaign-summary-item">
+                <span class="metric-label">Enabled</span>
+                <strong class="numeric"><%= @payload.campaigns.summary.enabled %></strong>
+              </div>
+              <div class="campaign-summary-item">
+                <span class="metric-label">Active</span>
+                <strong class="numeric"><%= @payload.campaigns.summary.active %></strong>
+              </div>
+              <div class="campaign-summary-item">
+                <span class="metric-label">Due</span>
+                <strong class="numeric"><%= @payload.campaigns.summary.due %></strong>
+              </div>
+              <div class="campaign-summary-item">
+                <span class="metric-label">Scheduled</span>
+                <strong class="numeric"><%= @payload.campaigns.summary.scheduled %></strong>
+              </div>
+            </div>
+
+            <%= if @payload.campaigns.next_dispatch do %>
+              <div class="campaign-next-card">
+                <div>
+                  <span class="detail-label">Next dispatch</span>
+                  <strong><%= @payload.campaigns.next_dispatch.title %></strong>
+                </div>
+                <div class="campaign-next-detail">
+                  <span><%= campaign_timing(@payload.campaigns.next_dispatch) %></span>
+                  <span class="muted"><%= @payload.campaigns.next_dispatch.outlook %></span>
+                </div>
+              </div>
+            <% end %>
+
+            <div class="table-wrap">
+              <table class="data-table campaign-table">
+                <thead>
+                  <tr>
+                    <th>Campaign</th>
+                    <th>Timing</th>
+                    <th>Admission</th>
+                    <th>Current issue</th>
+                    <th>Release / outcome</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr :for={campaign <- @payload.campaigns.items}>
+                    <td>
+                      <div class="detail-stack">
+                        <span class="issue-id"><%= campaign.title %></span>
+                        <span class="muted mono"><%= campaign.id %></span>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="detail-stack">
+                        <span><%= campaign_timing(campaign) %></span>
+                        <span class="muted">Every <%= format_duration(campaign.interval_seconds) %></span>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="detail-stack">
+                        <span><%= campaign.admission_state || "n/a" %></span>
+                        <span class="muted"><%= if campaign.idle_only, do: "Idle only", else: "Any load" %></span>
+                      </div>
+                    </td>
+                    <td><span class="issue-id"><%= campaign.current_issue_ref || "—" %></span></td>
+                    <td>
+                      <div class="detail-stack">
+                        <span><%= format_completion_states(campaign.completion_states) %></span>
+                        <span class="muted"><%= campaign.last_outcome || "No previous outcome" %></span>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="detail-stack">
+                        <span class={state_badge_class(campaign.status)}><%= campaign.status %></span>
+                        <%= if campaign.blocking_reason do %>
+                          <span class="campaign-blocker"><%= campaign.blocking_reason %></span>
+                        <% end %>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          <% else %>
+            <p class="empty-state"><%= @payload.campaigns.error %></p>
+          <% end %>
         </section>
 
         <section class="section-card">
@@ -440,6 +547,50 @@ defmodule SymphonyElixirWeb.DashboardLive do
     secs = rem(whole_seconds, 60)
     "#{mins}m #{secs}s"
   end
+
+  defp campaign_timing(campaign) do
+    cond do
+      present?(Map.get(campaign, :current_issue_ref)) ->
+        "After the current issue completes"
+
+      Map.get(campaign, :due, false) ->
+        "Due now"
+
+      is_integer(Map.get(campaign, :next_due_in_seconds)) ->
+        "In #{format_duration(Map.get(campaign, :next_due_in_seconds))}"
+
+      present?(Map.get(campaign, :next_due_at)) ->
+        Map.get(campaign, :next_due_at)
+
+      true ->
+        "Pending"
+    end
+  end
+
+  defp format_duration(seconds) when is_integer(seconds) and seconds >= 86_400 do
+    days = div(seconds, 86_400)
+    remainder = rem(seconds, 86_400)
+    if remainder >= 3_600, do: "#{days}d #{div(remainder, 3_600)}h", else: "#{days}d"
+  end
+
+  defp format_duration(seconds) when is_integer(seconds) and seconds >= 3_600 do
+    hours = div(seconds, 3_600)
+    remainder = rem(seconds, 3_600)
+    if remainder >= 60, do: "#{hours}h #{div(remainder, 60)}m", else: "#{hours}h"
+  end
+
+  defp format_duration(seconds) when is_integer(seconds) and seconds >= 60,
+    do: "#{div(seconds, 60)}m"
+
+  defp format_duration(seconds) when is_integer(seconds) and seconds >= 0, do: "#{seconds}s"
+  defp format_duration(_seconds), do: "n/a"
+
+  defp format_completion_states(states) when is_list(states) and states != [],
+    do: Enum.join(states, ", ")
+
+  defp format_completion_states(_states), do: "No release states reported"
+
+  defp present?(value), do: is_binary(value) and String.trim(value) != ""
 
   defp runtime_seconds_from_started_at(%DateTime{} = started_at, %DateTime{} = now) do
     DateTime.diff(now, started_at, :second)

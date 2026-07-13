@@ -17,6 +17,7 @@ defmodule SymphonyElixirWeb.Presenter do
             running: length(snapshot.running),
             retrying: length(snapshot.retrying)
           },
+          campaigns: campaigns_payload(),
           running: Enum.map(snapshot.running, &running_entry_payload/1),
           retrying: Enum.map(snapshot.retrying, &retry_entry_payload/1),
           codex_totals: snapshot.codex_totals,
@@ -348,6 +349,141 @@ defmodule SymphonyElixirWeb.Presenter do
 
   defp summarize_message(nil), do: nil
   defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)
+
+  defp campaigns_payload do
+    case campaign_panel() do
+      {:ok, path, panel} ->
+        campaigns =
+          panel
+          |> Map.get("campaigns", [])
+          |> Enum.filter(&is_map/1)
+          |> Enum.map(&campaign_payload/1)
+
+        %{
+          available: true,
+          source: path,
+          updated_at: Map.get(panel, "updated_at"),
+          summary: campaign_summary(campaigns),
+          next_dispatch: next_campaign_dispatch(campaigns),
+          items: campaigns,
+          error: nil
+        }
+
+      {:error, reason} ->
+        %{
+          available: false,
+          source: nil,
+          updated_at: nil,
+          summary: %{enabled: 0, active: 0, due: 0, scheduled: 0},
+          next_dispatch: nil,
+          items: [],
+          error: reason
+        }
+    end
+  end
+
+  defp campaign_panel do
+    case workers_root() do
+      nil ->
+        {:error, "Worker status root is not configured."}
+
+      root ->
+        find_campaign_panel(root)
+    end
+  end
+
+  defp find_campaign_panel(root) do
+    root
+    |> Path.join("*-panel.json")
+    |> Path.wildcard()
+    |> Enum.sort()
+    |> Enum.find_value(
+      {:error, "Waiting for a campaign-capable control-plane snapshot."},
+      &read_campaign_panel/1
+    )
+  end
+
+  defp read_campaign_panel(path) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, panel} when is_map(panel) <- Jason.decode(raw),
+         campaigns when is_list(campaigns) <- Map.get(panel, "campaigns") do
+      {:ok, path, Map.put(panel, "campaigns", campaigns)}
+    else
+      _ -> nil
+    end
+  end
+
+  defp workers_root do
+    Application.get_env(:symphony_elixir, :worker_status_root) ||
+      case Application.get_env(:symphony_elixir, :logs_root) do
+        nil -> nil
+        logs_root -> Path.join(logs_root, "workers")
+      end
+  end
+
+  defp campaign_payload(campaign) do
+    %{
+      id: Map.get(campaign, "id", "unknown"),
+      title: Map.get(campaign, "title", "Untitled campaign"),
+      enabled: Map.get(campaign, "enabled", false),
+      admission_state: Map.get(campaign, "admission_state"),
+      idle_only: Map.get(campaign, "idle_only", false),
+      interval_seconds: Map.get(campaign, "interval_seconds", 0),
+      completion_states: Map.get(campaign, "completion_states", []),
+      current_issue_ref: Map.get(campaign, "current_issue_ref"),
+      last_completed_at: Map.get(campaign, "last_completed_at"),
+      last_outcome: Map.get(campaign, "last_outcome"),
+      next_due_at: Map.get(campaign, "next_due_at"),
+      next_due_in_seconds: Map.get(campaign, "next_due_in_seconds"),
+      due: Map.get(campaign, "due", false),
+      queue_position: Map.get(campaign, "queue_position"),
+      blocking_reason: Map.get(campaign, "blocking_reason"),
+      status: Map.get(campaign, "status", "unknown")
+    }
+  end
+
+  defp campaign_summary(campaigns) do
+    %{
+      enabled: Enum.count(campaigns, & &1.enabled),
+      active: Enum.count(campaigns, &present?(&1.current_issue_ref)),
+      due: Enum.count(campaigns, &(&1.enabled and &1.due)),
+      scheduled: Enum.count(campaigns, &(&1.enabled and not &1.due and not present?(&1.current_issue_ref)))
+    }
+  end
+
+  defp next_campaign_dispatch(campaigns) do
+    ready =
+      Enum.find(campaigns, &(&1.queue_position == 1 and is_nil(&1.blocking_reason)))
+
+    blocked =
+      campaigns
+      |> Enum.filter(&(&1.enabled and &1.due))
+      |> Enum.min_by(&{&1.next_due_at || "", &1.id}, fn -> nil end)
+
+    scheduled =
+      campaigns
+      |> Enum.filter(&(&1.enabled and is_nil(&1.current_issue_ref)))
+      |> Enum.reject(&is_nil(&1.next_due_in_seconds))
+      |> Enum.min_by(&{&1.next_due_in_seconds, &1.id}, fn -> nil end)
+
+    select_next_campaign(ready, blocked, scheduled, active_campaign?(campaigns))
+  end
+
+  defp select_next_campaign(ready, _blocked, _scheduled, _active?) when not is_nil(ready),
+    do: Map.put(ready, :outlook, "Ready on the next poll")
+
+  defp select_next_campaign(_ready, blocked, _scheduled, _active?) when not is_nil(blocked),
+    do: Map.put(blocked, :outlook, blocked.blocking_reason || "Waiting for scheduler admission")
+
+  defp select_next_campaign(_ready, _blocked, scheduled, _active?) when not is_nil(scheduled),
+    do: Map.put(scheduled, :outlook, "Scheduled")
+
+  defp select_next_campaign(_ready, _blocked, _scheduled, true),
+    do: %{id: nil, title: "Active campaign work", outlook: "Next run waits for completion"}
+
+  defp select_next_campaign(_ready, _blocked, _scheduled, false), do: nil
+
+  defp active_campaign?(campaigns), do: Enum.any?(campaigns, &present?(&1.current_issue_ref))
 
   defp due_at_iso8601(due_in_ms) when is_integer(due_in_ms) do
     DateTime.utc_now()

@@ -101,6 +101,18 @@ defmodule SymphonyElixir.ExtensionsTest do
     :ok
   end
 
+  setup do
+    logs_root = Application.get_env(:symphony_elixir, :logs_root)
+    worker_status_root = Application.get_env(:symphony_elixir, :worker_status_root)
+
+    on_exit(fn ->
+      restore_application_env(:logs_root, logs_root)
+      restore_application_env(:worker_status_root, worker_status_root)
+    end)
+
+    :ok
+  end
+
   test "workflow store reloads changes, keeps last good workflow, and falls back when stopped" do
     ensure_workflow_store_running()
     assert {:ok, %{prompt: "You are an agent for this repository."}} = Workflow.current()
@@ -321,6 +333,7 @@ defmodule SymphonyElixir.ExtensionsTest do
 
   test "phoenix observability api preserves state, issue, and refresh responses" do
     snapshot = static_snapshot()
+    configure_campaign_panel!()
     orchestrator_name = Module.concat(__MODULE__, :ObservabilityApiOrchestrator)
 
     {:ok, _pid} =
@@ -341,7 +354,18 @@ defmodule SymphonyElixir.ExtensionsTest do
     state_payload = json_response(conn, 200)
     expected_execution = expected_agent_working_execution()
 
-    assert state_payload == %{
+    assert state_payload["campaigns"]["available"]
+
+    assert state_payload["campaigns"]["summary"] == %{
+             "enabled" => 2,
+             "active" => 0,
+             "due" => 1,
+             "scheduled" => 1
+           }
+
+    assert state_payload["campaigns"]["next_dispatch"]["id"] == "performance"
+
+    assert Map.delete(state_payload, "campaigns") == %{
              "generated_at" => state_payload["generated_at"],
              "counts" => %{"running" => 1, "retrying" => 1},
              "running" => [
@@ -527,6 +551,7 @@ defmodule SymphonyElixir.ExtensionsTest do
   test "dashboard liveview renders and refreshes over pubsub" do
     orchestrator_name = Module.concat(__MODULE__, :DashboardOrchestrator)
     snapshot = static_snapshot()
+    configure_campaign_panel!()
 
     {:ok, orchestrator_pid} =
       StaticOrchestrator.start_link(
@@ -552,6 +577,12 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert html =~ "Offline"
     assert html =~ "Copy ID"
     assert html =~ "Codex update"
+    assert html =~ "Recurring campaigns"
+    assert html =~ "Next dispatch"
+    assert html =~ "Recurring performance improvement"
+    assert html =~ "Observability deep dive"
+    assert html =~ "waiting for all workers"
+    assert html =~ "Human Review, Done"
     assert html =~ "Click a running session to inspect live execution details."
     refute html =~ "Agent details"
     refute html =~ "data-runtime-clock="
@@ -732,6 +763,62 @@ defmodule SymphonyElixir.ExtensionsTest do
       rate_limits: %{"primary" => %{"remaining" => 11}}
     }
   end
+
+  defp configure_campaign_panel! do
+    logs_root = Path.join(System.tmp_dir!(), "symphony-campaigns-#{System.unique_integer([:positive])}")
+    workers_root = Path.join(logs_root, "workers")
+    File.mkdir_p!(workers_root)
+
+    panel = %{
+      "schema_version" => 4,
+      "updated_at" => "2026-07-13T15:00:00Z",
+      "campaigns" => [
+        %{
+          "id" => "performance",
+          "title" => "Recurring performance improvement",
+          "enabled" => true,
+          "admission_state" => "Todo",
+          "idle_only" => true,
+          "interval_seconds" => 86_400,
+          "completion_states" => ["Done", "Canceled", "Duplicate"],
+          "current_issue_ref" => nil,
+          "last_completed_at" => "2026-07-12T15:00:00Z",
+          "last_outcome" => "Done",
+          "next_due_at" => "2026-07-13T15:00:00Z",
+          "next_due_in_seconds" => 0,
+          "due" => true,
+          "queue_position" => 1,
+          "blocking_reason" => "waiting for all workers and regular work to become idle",
+          "status" => "due, blocked: waiting for all workers"
+        },
+        %{
+          "id" => "observability-deep-dive",
+          "title" => "Observability deep dive",
+          "enabled" => true,
+          "admission_state" => "Todo",
+          "idle_only" => true,
+          "interval_seconds" => 18_000,
+          "completion_states" => ["Human Review", "Done"],
+          "current_issue_ref" => nil,
+          "last_completed_at" => nil,
+          "last_outcome" => nil,
+          "next_due_at" => "2026-07-13T20:00:00Z",
+          "next_due_in_seconds" => 18_000,
+          "due" => false,
+          "queue_position" => nil,
+          "blocking_reason" => nil,
+          "status" => "scheduled"
+        }
+      ]
+    }
+
+    File.write!(Path.join(workers_root, "agent-foundry-panel.json"), Jason.encode!(panel))
+    Application.put_env(:symphony_elixir, :logs_root, logs_root)
+    Application.put_env(:symphony_elixir, :worker_status_root, workers_root)
+  end
+
+  defp restore_application_env(key, nil), do: Application.delete_env(:symphony_elixir, key)
+  defp restore_application_env(key, value), do: Application.put_env(:symphony_elixir, key, value)
 
   defp expected_agent_working_execution do
     %{
