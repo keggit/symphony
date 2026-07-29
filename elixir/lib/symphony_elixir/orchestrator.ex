@@ -65,8 +65,10 @@ defmodule SymphonyElixir.Orchestrator do
       codex_rate_limits: nil
     }
 
-    run_terminal_workspace_cleanup()
-    state = schedule_tick(state, 0)
+    state =
+      state
+      |> run_terminal_workspace_cleanup()
+      |> schedule_tick(0)
 
     {:ok, state}
   end
@@ -365,6 +367,13 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   @doc false
+  @spec reconcile_missing_blocked_issue_ids_for_test([String.t()], [Issue.t()], term()) :: term()
+  def reconcile_missing_blocked_issue_ids_for_test(requested_issue_ids, issues, %State{} = state)
+      when is_list(requested_issue_ids) and is_list(issues) do
+    reconcile_missing_blocked_issue_ids(state, requested_issue_ids, issues)
+  end
+
+  @doc false
   @spec handle_retry_issue_lookup_for_test(Issue.t(), term(), String.t(), non_neg_integer(), map()) ::
           term()
   def handle_retry_issue_lookup_for_test(%Issue{} = issue, %State{} = state, issue_id, attempt, metadata)
@@ -415,7 +424,9 @@ defmodule SymphonyElixir.Orchestrator do
       terminal_issue_state?(issue.state, terminal_states) ->
         Logger.info("Issue moved to terminal state: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
 
-        terminate_running_issue(state, issue.id, true)
+        state
+        |> refresh_running_issue_state(issue)
+        |> terminate_running_issue(issue.id, true)
 
       !issue_routable?(issue) ->
         Logger.info("Issue no longer routed to this worker: #{issue_context(issue)} assignee=#{inspect(issue.assignee_id)}; stopping active agent")
@@ -448,12 +459,14 @@ defmodule SymphonyElixir.Orchestrator do
   defp reconcile_blocked_issue_state(%Issue{} = issue, state, active_states, terminal_states) do
     cond do
       terminal_issue_state?(issue.state, terminal_states) ->
-        Logger.info("Blocked issue moved to terminal state: #{issue_context(issue)} state=#{issue.state}; releasing block")
-        cleanup_issue_workspace(issue.identifier, blocked_issue_worker_host(state, issue.id))
-        release_issue_claim(state, issue.id)
+        retry_blocked_issue_cleanup(state, issue)
 
       !issue_routable?(issue) ->
         Logger.info("Blocked issue no longer routed to this worker: #{issue_context(issue)} assignee=#{inspect(issue.assignee_id)}; releasing block")
+        release_issue_claim(state, issue.id)
+
+      active_issue_state?(issue.state, active_states) and cleanup_pending?(state, issue.id) ->
+        Logger.info("Issue with pending workspace cleanup returned to an active state: #{issue_context(issue)} state=#{issue.state}; preserving workspace and releasing cleanup block")
         release_issue_claim(state, issue.id)
 
       active_issue_state?(issue.state, active_states) ->
@@ -466,6 +479,49 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_blocked_issue_state(_issue, state, _active_states, _terminal_states), do: state
+
+  defp retry_blocked_issue_cleanup(%State{} = state, %Issue{} = issue) do
+    worker_host = blocked_issue_worker_host(state, issue.id)
+    identifier = blocked_issue_identifier(state, issue.id) || issue.identifier
+
+    case cleanup_issue_workspace(identifier, worker_host) do
+      :ok ->
+        Logger.info("Blocked terminal workspace cleanup completed: #{issue_context(issue)} state=#{issue.state}; releasing block")
+        release_issue_claim(state, issue.id)
+
+      {:error, _reason, _path} = cleanup_error ->
+        error = workspace_cleanup_error(cleanup_error)
+
+        Logger.warning("Blocked terminal workspace cleanup still failing for #{issue_context(issue)} state=#{issue.state}: #{error}; retrying on the next poll")
+
+        update_cleanup_block(state, issue, error)
+    end
+  end
+
+  defp update_cleanup_block(%State{} = state, %Issue{} = issue, error, worker_host \\ nil) do
+    blocked_entry =
+      state.blocked
+      |> Map.get(issue.id, %{})
+      |> Map.put_new(:identifier, issue.identifier)
+      |> Map.put(:issue, issue)
+      |> Map.put(:error, error)
+      |> Map.put(:cleanup_pending, true)
+      |> Map.put_new(:worker_host, worker_host)
+      |> Map.put_new(:blocked_at, DateTime.utc_now())
+
+    %{
+      state
+      | claimed: MapSet.put(state.claimed, issue.id),
+        blocked: Map.put(state.blocked, issue.id, blocked_entry),
+        retry_attempts: Map.delete(state.retry_attempts, issue.id)
+    }
+  end
+
+  defp cleanup_pending?(%State{} = state, issue_id) do
+    state.blocked
+    |> Map.get(issue_id, %{})
+    |> Map.get(:cleanup_pending, false)
+  end
 
   defp reconcile_missing_running_issue_ids(%State{} = state, requested_issue_ids, issues)
        when is_list(requested_issue_ids) and is_list(issues) do
@@ -500,11 +556,17 @@ defmodule SymphonyElixir.Orchestrator do
       |> MapSet.new()
 
     Enum.reduce(requested_issue_ids, state, fn issue_id, state_acc ->
-      if MapSet.member?(visible_issue_ids, issue_id) do
-        state_acc
-      else
-        Logger.info("Blocked issue no longer visible during state refresh: issue_id=#{issue_id}; releasing block")
-        release_issue_claim(state_acc, issue_id)
+      cond do
+        MapSet.member?(visible_issue_ids, issue_id) ->
+          state_acc
+
+        cleanup_pending?(state_acc, issue_id) ->
+          Logger.warning("Issue with pending workspace cleanup is not visible during state refresh: issue_id=#{issue_id}; preserving cleanup block and retrying state lookup on the next poll")
+          state_acc
+
+        true ->
+          Logger.info("Blocked issue no longer visible during state refresh: issue_id=#{issue_id}; releasing block")
+          release_issue_claim(state_acc, issue_id)
       end
     end)
   end
@@ -552,23 +614,45 @@ defmodule SymphonyElixir.Orchestrator do
         state = record_session_completion_totals(state, running_entry)
         worker_host = Map.get(running_entry, :worker_host)
 
-        if cleanup_workspace do
-          cleanup_issue_workspace(identifier, worker_host)
-        end
-
         stop_running_task(pid, ref)
 
-        %{
-          state
-          | running: Map.delete(state.running, issue_id),
-            claimed: MapSet.delete(state.claimed, issue_id),
-            blocked: Map.delete(state.blocked, issue_id),
-            retry_attempts: Map.delete(state.retry_attempts, issue_id)
-        }
+        cleanup_result =
+          if cleanup_workspace do
+            cleanup_issue_workspace(identifier, worker_host)
+          else
+            :ok
+          end
+
+        finish_terminated_issue(state, issue_id, running_entry, cleanup_result)
 
       _ ->
         release_issue_claim(state, issue_id)
     end
+  end
+
+  defp finish_terminated_issue(state, issue_id, _running_entry, :ok) do
+    %{
+      state
+      | running: Map.delete(state.running, issue_id),
+        claimed: MapSet.delete(state.claimed, issue_id),
+        blocked: Map.delete(state.blocked, issue_id),
+        retry_attempts: Map.delete(state.retry_attempts, issue_id)
+    }
+  end
+
+  defp finish_terminated_issue(
+         state,
+         issue_id,
+         running_entry,
+         {:error, _reason, _path} = cleanup_error
+       ) do
+    error = workspace_cleanup_error(cleanup_error)
+
+    Logger.warning("Workspace cleanup blocked for issue_id=#{issue_id} issue_identifier=#{Map.get(running_entry, :identifier, issue_id)}: #{error}; retrying on the next poll")
+
+    state
+    |> block_issue_from_entry(issue_id, running_entry, error)
+    |> mark_cleanup_pending(issue_id)
   end
 
   defp reconcile_stalled_running_issues(%State{} = state) do
@@ -764,6 +848,20 @@ defmodule SymphonyElixir.Orchestrator do
         claimed: MapSet.put(state.claimed, issue_id),
         blocked: Map.put(state.blocked, issue_id, blocked_entry)
     }
+  end
+
+  defp mark_cleanup_pending(%State{} = state, issue_id) do
+    blocked_entry =
+      state.blocked
+      |> Map.fetch!(issue_id)
+      |> Map.put(:cleanup_pending, true)
+
+    %{state | blocked: Map.put(state.blocked, issue_id, blocked_entry)}
+  end
+
+  defp workspace_cleanup_error({:error, reason, path}) do
+    path_suffix = if path == "", do: "", else: " path=#{path}"
+    "workspace cleanup failed: #{inspect(reason, limit: 20, printable_limit: 2_048)}#{path_suffix}"
   end
 
   defp choose_issues(issues, state) do
@@ -1106,8 +1204,20 @@ defmodule SymphonyElixir.Orchestrator do
       terminal_issue_state?(issue.state, terminal_states) ->
         Logger.info("Issue state is terminal: issue_id=#{issue_id} issue_identifier=#{issue.identifier} state=#{issue.state}; removing associated workspace")
 
-        cleanup_issue_workspace(issue.identifier, metadata[:worker_host])
-        {:noreply, release_issue_claim(state, issue_id)}
+        cleanup_identifier = metadata[:identifier] || issue.identifier
+        cleanup_issue = %{issue | identifier: cleanup_identifier}
+
+        case cleanup_issue_workspace(cleanup_identifier, metadata[:worker_host]) do
+          :ok ->
+            {:noreply, release_issue_claim(state, issue_id)}
+
+          {:error, _reason, _path} = cleanup_error ->
+            error = workspace_cleanup_error(cleanup_error)
+
+            Logger.warning("Retry cleanup blocked for #{issue_context(issue)} state=#{issue.state}: #{error}; retrying on the next poll")
+
+            {:noreply, update_cleanup_block(state, cleanup_issue, error, metadata[:worker_host])}
+        end
 
       retry_candidate_issue?(issue, terminal_states) ->
         handle_active_retry(state, issue, attempt, metadata)
@@ -1138,20 +1248,41 @@ defmodule SymphonyElixir.Orchestrator do
     |> Map.get(:worker_host)
   end
 
-  defp run_terminal_workspace_cleanup do
+  defp blocked_issue_identifier(%State{} = state, issue_id) do
+    state.blocked
+    |> Map.get(issue_id, %{})
+    |> Map.get(:identifier)
+  end
+
+  defp run_terminal_workspace_cleanup(%State{} = state) do
     case Tracker.fetch_issues_by_states(Config.settings!().tracker.terminal_states) do
       {:ok, issues} ->
-        issues
-        |> Enum.each(fn
-          %Issue{identifier: identifier} when is_binary(identifier) ->
-            cleanup_issue_workspace(identifier)
+        Enum.reduce(issues, state, fn
+          %Issue{id: issue_id, identifier: identifier} = issue, state_acc
+          when is_binary(issue_id) and is_binary(identifier) ->
+            cleanup_terminal_issue_at_startup(state_acc, issue)
 
-          _ ->
-            :ok
+          _issue, state_acc ->
+            state_acc
         end)
 
       {:error, reason} ->
         Logger.warning("Skipping startup terminal workspace cleanup; failed to fetch terminal issues: #{inspect(reason)}")
+        state
+    end
+  end
+
+  defp cleanup_terminal_issue_at_startup(%State{} = state, %Issue{} = issue) do
+    case cleanup_issue_workspace(issue.identifier) do
+      :ok ->
+        state
+
+      {:error, _reason, _path} = cleanup_error ->
+        error = workspace_cleanup_error(cleanup_error)
+
+        Logger.warning("Startup terminal cleanup blocked for #{issue_context(issue)} state=#{issue.state}: #{error}; retrying on the next poll")
+
+        update_cleanup_block(state, issue, error)
     end
   end
 

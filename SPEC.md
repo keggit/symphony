@@ -800,9 +800,12 @@ Part B: Tracker state refresh
 
 - Fetch current issue states for all running issue IDs.
 - For each running issue:
-  - If tracker state is terminal: terminate worker and clean workspace.
+  - If tracker state is terminal: terminate and await the worker, then clean the workspace.
   - If tracker state is still active: update the in-memory issue snapshot.
   - If tracker state is neither active nor terminal: terminate worker without workspace cleanup.
+- If terminal workspace cleanup fails, retain a cleanup-pending claim and retry on later polls while
+  the issue remains terminal. If the issue returns to an active state, preserve the workspace and
+  release the cleanup-pending claim.
 - If state refresh fails, keep workers running and try again on the next tick.
 
 ### 8.6 Startup Terminal Workspace Cleanup
@@ -889,7 +892,11 @@ Failure semantics:
 - `after_create` failure or timeout is fatal to workspace creation.
 - `before_run` failure or timeout is fatal to the current run attempt.
 - `after_run` failure or timeout is logged and ignored.
-- `before_remove` failure or timeout is logged and ignored.
+- `before_remove` failure or timeout aborts removal and preserves the workspace.
+- Cleanup spanning multiple configured worker hosts attempts every host and reports the first
+  removal error after all hosts have been attempted.
+- Failed terminal cleanup remains pending and is retried on subsequent reconciliation polls while
+  the issue remains terminal.
 
 ### 9.5 Safety Invariants
 
@@ -1770,6 +1777,7 @@ function reconcile_running_issues(state):
 
   for issue in refreshed:
     if issue.state in terminal_states:
+      # Termination must complete before workspace cleanup can begin.
       state = terminate_running_issue(state, issue.id, cleanup_workspace=true)
     else if issue.state in active_states:
       state.running[issue.id].issue = issue
@@ -1976,7 +1984,7 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - `after_create` hook runs only on new workspace creation
 - `before_run` hook runs before each attempt and failure/timeouts abort the current attempt
 - `after_run` hook runs after each attempt and failure/timeouts are logged and ignored
-- `before_remove` hook runs on cleanup and failures/timeouts are ignored
+- `before_remove` hook runs on cleanup and failures/timeouts abort removal and preserve the workspace
 - Workspace path sanitization and root containment invariants are enforced before agent launch
 - Agent launch uses the per-issue workspace path as cwd and rejects out-of-root paths
 
@@ -1999,7 +2007,8 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - `Todo` issue with terminal blockers is eligible
 - Active-state issue refresh updates running entry state
 - Non-active state stops running agent without workspace cleanup
-- Terminal state stops running agent and cleans workspace
+- Terminal state terminates and awaits the running agent before cleaning its workspace
+- Failed terminal workspace cleanup remains claimed and is retried on later reconciliation polls
 - Reconciliation with no running issues is a no-op
 - Normal worker exit schedules a short continuation retry (attempt 1)
 - Abnormal worker exit increments retries with 10s-based exponential backoff

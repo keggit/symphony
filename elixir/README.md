@@ -136,6 +136,9 @@ Notes:
   identifier, title, and body.
 - Use `hooks.after_create` to bootstrap a fresh workspace. For a Git-backed repo, you can run
   `git clone ... .` there, along with any other setup commands you need.
+- `hooks.before_remove` is a deletion guard: a failure or timeout keeps the workspace intact so
+  cleanup can be retried after the underlying problem is fixed. Terminal cleanup remains pending
+  and is retried on later polls while the issue stays terminal.
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
 - `tracker.api_key` reads from `LINEAR_API_KEY` when unset or when value is `$LINEAR_API_KEY`.

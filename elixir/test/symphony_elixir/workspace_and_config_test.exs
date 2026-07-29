@@ -687,7 +687,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     end
   end
 
-  test "workspace remove continues when before_remove hook fails" do
+  test "workspace remove preserves the workspace when before_remove hook fails" do
     test_root =
       Path.join(
         System.tmp_dir!(),
@@ -705,14 +705,18 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       )
 
       assert {:ok, workspace} = Workspace.create_for_issue("MT-HOOKS-FAIL")
-      assert :ok = Workspace.remove_issue_workspaces("MT-HOOKS-FAIL")
-      refute File.exists?(workspace)
+
+      assert {:error, {:workspace_hook_failed, "before_remove", 17, output}, ""} =
+               Workspace.remove_issue_workspaces("MT-HOOKS-FAIL")
+
+      assert output == "failure\n"
+      assert File.exists?(workspace)
     after
       File.rm_rf(test_root)
     end
   end
 
-  test "workspace remove continues when before_remove hook fails with large output" do
+  test "workspace remove preserves the workspace when before_remove hook fails with large output" do
     test_root =
       Path.join(
         System.tmp_dir!(),
@@ -730,26 +734,18 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       )
 
       assert {:ok, workspace} = Workspace.create_for_issue("MT-HOOKS-LARGE-FAIL")
-      assert :ok = Workspace.remove_issue_workspaces("MT-HOOKS-LARGE-FAIL")
-      refute File.exists?(workspace)
+
+      assert {:error, {:workspace_hook_failed, "before_remove", 17, output}, ""} =
+               Workspace.remove_issue_workspaces("MT-HOOKS-LARGE-FAIL")
+
+      assert byte_size(output) == 3_000
+      assert File.exists?(workspace)
     after
       File.rm_rf(test_root)
     end
   end
 
-  test "workspace remove continues when before_remove hook times out" do
-    previous_timeout = Application.get_env(:symphony_elixir, :workspace_hook_timeout_ms)
-
-    on_exit(fn ->
-      if is_nil(previous_timeout) do
-        Application.delete_env(:symphony_elixir, :workspace_hook_timeout_ms)
-      else
-        Application.put_env(:symphony_elixir, :workspace_hook_timeout_ms, previous_timeout)
-      end
-    end)
-
-    Application.put_env(:symphony_elixir, :workspace_hook_timeout_ms, 10)
-
+  test "workspace remove preserves the workspace when before_remove hook times out" do
     test_root =
       Path.join(
         System.tmp_dir!(),
@@ -763,12 +759,16 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
 
       write_workflow_file!(Workflow.workflow_file_path(),
         workspace_root: workspace_root,
-        hook_before_remove: "sleep 1"
+        hook_before_remove: "sleep 1",
+        hook_timeout_ms: 10
       )
 
       assert {:ok, workspace} = Workspace.create_for_issue("MT-HOOKS-TIMEOUT")
-      assert :ok = Workspace.remove_issue_workspaces("MT-HOOKS-TIMEOUT")
-      refute File.exists?(workspace)
+
+      assert {:error, {:workspace_hook_timeout, "before_remove", 10}, ""} =
+               Workspace.remove_issue_workspaces("MT-HOOKS-TIMEOUT")
+
+      assert File.exists?(workspace)
     after
       File.rm_rf(test_root)
     end
@@ -1364,6 +1364,177 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       assert trace =~ "echo before-remove"
       assert trace =~ "rm -rf"
       assert trace =~ workspace_path
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "remote before_remove failure preserves the workspace and skips the remove command" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-remote-remove-veto-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    previous_trace = System.get_env("SYMP_TEST_SSH_TRACE")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+      restore_env("SYMP_TEST_SSH_TRACE", previous_trace)
+    end)
+
+    try do
+      trace_file = Path.join(test_root, "ssh.trace")
+      fake_ssh = Path.join(test_root, "ssh")
+
+      File.mkdir_p!(test_root)
+      System.put_env("SYMP_TEST_SSH_TRACE", trace_file)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(fake_ssh, """
+      #!/bin/sh
+      trace_file="${SYMP_TEST_SSH_TRACE:-/tmp/symphony-fake-ssh.trace}"
+      printf 'ARGV:%s\\n' "$*" >> "$trace_file"
+      printf 'remote hook failed\\n'
+      exit 17
+      """)
+
+      File.chmod!(fake_ssh, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: "~/.symphony-remote-workspaces",
+        worker_ssh_hosts: ["worker-01"],
+        hook_before_remove: "echo before-remove"
+      )
+
+      assert {:error, {:workspace_hook_failed, "before_remove", 17, output}, ""} =
+               Workspace.remove_issue_workspaces("MT-SSH-VETO", "worker-01")
+
+      assert output == "remote hook failed\n"
+
+      trace = File.read!(trace_file)
+      assert trace =~ "worker-01"
+      assert trace =~ "echo before-remove"
+      refute trace =~ "rm -rf"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "remote before_remove timeout preserves the workspace and reports the hook name" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-remote-remove-timeout-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    previous_trace = System.get_env("SYMP_TEST_SSH_TRACE")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+      restore_env("SYMP_TEST_SSH_TRACE", previous_trace)
+    end)
+
+    try do
+      trace_file = Path.join(test_root, "ssh.trace")
+      fake_ssh = Path.join(test_root, "ssh")
+
+      File.mkdir_p!(test_root)
+      System.put_env("SYMP_TEST_SSH_TRACE", trace_file)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(fake_ssh, """
+      #!/bin/sh
+      trace_file="${SYMP_TEST_SSH_TRACE:-/tmp/symphony-fake-ssh.trace}"
+      printf 'ARGV:%s\\n' "$*" >> "$trace_file"
+      sleep 2
+      exit 0
+      """)
+
+      File.chmod!(fake_ssh, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: "~/.symphony-remote-workspaces",
+        worker_ssh_hosts: ["worker-01"],
+        hook_before_remove: "echo before-remove",
+        hook_timeout_ms: 500
+      )
+
+      assert {:error, {:workspace_hook_timeout, "before_remove", 500}, ""} =
+               Workspace.remove_issue_workspaces("MT-SSH-TIMEOUT", "worker-01")
+
+      trace = File.read!(trace_file)
+      assert trace =~ "worker-01"
+      assert trace =~ "echo before-remove"
+      refute trace =~ "rm -rf"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "multi-host workspace cleanup attempts every host and returns the first error" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-remote-remove-all-hosts-#{System.unique_integer([:positive])}"
+      )
+
+    previous_path = System.get_env("PATH")
+    previous_trace = System.get_env("SYMP_TEST_SSH_TRACE")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+      restore_env("SYMP_TEST_SSH_TRACE", previous_trace)
+    end)
+
+    try do
+      trace_file = Path.join(test_root, "ssh.trace")
+      fake_ssh = Path.join(test_root, "ssh")
+
+      File.mkdir_p!(test_root)
+      System.put_env("SYMP_TEST_SSH_TRACE", trace_file)
+      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+
+      File.write!(fake_ssh, """
+      #!/bin/sh
+      trace_file="${SYMP_TEST_SSH_TRACE:-/tmp/symphony-fake-ssh.trace}"
+      printf 'ARGV:%s\\n' "$*" >> "$trace_file"
+
+      case "$*" in
+        *worker-fail*"echo before-remove"*)
+          printf 'first host failed\\n'
+          exit 19
+          ;;
+        *worker-later*"echo before-remove"*)
+          printf 'later host failed\\n'
+          exit 23
+          ;;
+      esac
+
+      exit 0
+      """)
+
+      File.chmod!(fake_ssh, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: "~/.symphony-remote-workspaces",
+        worker_ssh_hosts: ["worker-fail", "worker-ok", "worker-later"],
+        hook_before_remove: "echo before-remove"
+      )
+
+      assert {:error, {:workspace_hook_failed, "before_remove", 19, output}, ""} =
+               Workspace.remove_issue_workspaces("MT-SSH-ALL")
+
+      assert output == "first host failed\n"
+
+      trace = File.read!(trace_file)
+      assert trace =~ "worker-fail"
+      assert trace =~ "worker-ok"
+      assert trace =~ "worker-later"
+      assert length(Regex.scan(~r/echo before-remove/, trace)) == 3
+      assert length(Regex.scan(~r/rm -rf/, trace)) == 1
     after
       File.rm_rf(test_root)
     end

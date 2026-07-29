@@ -84,20 +84,21 @@ defmodule SymphonyElixir.Workspace do
     {:ok, workspace, true}
   end
 
-  @spec remove(Path.t()) :: {:ok, [String.t()]} | {:error, term(), String.t()}
+  @type remove_result :: {:ok, [String.t()]} | {:error, term(), String.t()}
+  @type cleanup_result :: :ok | {:error, term(), String.t()}
+
+  @spec remove(Path.t()) :: remove_result()
   def remove(workspace), do: remove(workspace, nil)
 
-  @spec remove(Path.t(), worker_host()) :: {:ok, [String.t()]} | {:error, term(), String.t()}
+  @spec remove(Path.t(), worker_host()) :: remove_result()
   def remove(workspace, nil) do
     case File.exists?(workspace) do
       true ->
-        case validate_workspace_path(workspace, nil) do
-          :ok ->
-            maybe_run_before_remove_hook(workspace, nil)
-            File.rm_rf(workspace)
-
-          {:error, reason} ->
-            {:error, reason, ""}
+        with :ok <- validate_workspace_path(workspace, nil),
+             :ok <- maybe_run_before_remove_hook(workspace, nil) do
+          File.rm_rf(workspace)
+        else
+          {:error, reason} -> {:error, reason, ""}
         end
 
       false ->
@@ -106,8 +107,56 @@ defmodule SymphonyElixir.Workspace do
   end
 
   def remove(workspace, worker_host) when is_binary(worker_host) do
-    maybe_run_before_remove_hook(workspace, worker_host)
+    case maybe_run_before_remove_hook(workspace, worker_host) do
+      :ok ->
+        remove_remote_workspace(workspace, worker_host)
 
+      {:error, reason} ->
+        {:error, reason, ""}
+    end
+  end
+
+  @spec remove_issue_workspaces(term()) :: cleanup_result()
+  def remove_issue_workspaces(identifier), do: remove_issue_workspaces(identifier, nil)
+
+  @spec remove_issue_workspaces(term(), worker_host()) :: cleanup_result()
+  def remove_issue_workspaces(identifier, worker_host) when is_binary(identifier) and is_binary(worker_host) do
+    safe_id = safe_identifier(identifier)
+
+    case workspace_path_for_issue(safe_id, worker_host) do
+      {:ok, workspace} -> normalize_cleanup_result(remove(workspace, worker_host))
+      {:error, reason} -> {:error, reason, ""}
+    end
+  end
+
+  def remove_issue_workspaces(identifier, nil) when is_binary(identifier) do
+    safe_id = safe_identifier(identifier)
+
+    case Config.settings!().worker.ssh_hosts do
+      [] ->
+        case workspace_path_for_issue(safe_id, nil) do
+          {:ok, workspace} -> normalize_cleanup_result(remove(workspace, nil))
+          {:error, reason} -> {:error, reason, ""}
+        end
+
+      worker_hosts ->
+        Enum.reduce(worker_hosts, :ok, fn worker_host, first_error ->
+          current_result = remove_issue_workspaces(identifier, worker_host)
+          keep_first_cleanup_error(first_error, current_result)
+        end)
+    end
+  end
+
+  def remove_issue_workspaces(_identifier, _worker_host) do
+    :ok
+  end
+
+  defp normalize_cleanup_result({:ok, _removed_paths}), do: :ok
+  defp normalize_cleanup_result({:error, _reason, _path} = error), do: error
+  defp keep_first_cleanup_error(:ok, current_result), do: current_result
+  defp keep_first_cleanup_error(first_error, _current_result), do: first_error
+
+  defp remove_remote_workspace(workspace, worker_host) do
     script =
       [
         remote_shell_assign("workspace", workspace),
@@ -125,42 +174,6 @@ defmodule SymphonyElixir.Workspace do
       {:error, reason} ->
         {:error, reason, ""}
     end
-  end
-
-  @spec remove_issue_workspaces(term()) :: :ok
-  def remove_issue_workspaces(identifier), do: remove_issue_workspaces(identifier, nil)
-
-  @spec remove_issue_workspaces(term(), worker_host()) :: :ok
-  def remove_issue_workspaces(identifier, worker_host) when is_binary(identifier) and is_binary(worker_host) do
-    safe_id = safe_identifier(identifier)
-
-    case workspace_path_for_issue(safe_id, worker_host) do
-      {:ok, workspace} -> remove(workspace, worker_host)
-      {:error, _reason} -> :ok
-    end
-
-    :ok
-  end
-
-  def remove_issue_workspaces(identifier, nil) when is_binary(identifier) do
-    safe_id = safe_identifier(identifier)
-
-    case Config.settings!().worker.ssh_hosts do
-      [] ->
-        case workspace_path_for_issue(safe_id, nil) do
-          {:ok, workspace} -> remove(workspace, nil)
-          {:error, _reason} -> :ok
-        end
-
-      worker_hosts ->
-        Enum.each(worker_hosts, &remove_issue_workspaces(identifier, &1))
-    end
-
-    :ok
-  end
-
-  def remove_issue_workspaces(_identifier, _worker_host) do
-    :ok
   end
 
   @spec run_before_run_hook(Path.t(), map() | String.t() | nil, worker_host()) ::
@@ -242,7 +255,6 @@ defmodule SymphonyElixir.Workspace do
               "before_remove",
               nil
             )
-            |> ignore_hook_failure()
         end
 
       false ->
@@ -281,10 +293,12 @@ defmodule SymphonyElixir.Workspace do
           {:error, {:workspace_hook_timeout, "before_remove", _timeout_ms} = reason} ->
             {:error, reason}
 
+          {:error, {:workspace_remote_command_timeout, ^worker_host, timeout_ms}} ->
+            {:error, {:workspace_hook_timeout, "before_remove", timeout_ms}}
+
           {:error, reason} ->
             {:error, reason}
         end
-        |> ignore_hook_failure()
     end
   end
 
@@ -323,8 +337,8 @@ defmodule SymphonyElixir.Workspace do
       {:ok, cmd_result} ->
         handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
 
-      {:error, {:workspace_hook_timeout, ^hook_name, _timeout_ms} = reason} ->
-        {:error, reason}
+      {:error, {:workspace_remote_command_timeout, ^worker_host, timeout_ms}} ->
+        {:error, {:workspace_hook_timeout, hook_name, timeout_ms}}
 
       {:error, reason} ->
         {:error, reason}
@@ -435,7 +449,7 @@ defmodule SymphonyElixir.Workspace do
   defp run_remote_command(worker_host, script, timeout_ms)
        when is_binary(worker_host) and is_binary(script) and is_integer(timeout_ms) and timeout_ms > 0 do
     task =
-      Task.async(fn ->
+      Task.Supervisor.async_nolink(SymphonyElixir.TaskSupervisor, fn ->
         SSH.run(worker_host, script, stderr_to_stdout: true)
       end)
 
@@ -443,9 +457,12 @@ defmodule SymphonyElixir.Workspace do
       {:ok, result} ->
         result
 
+      {:exit, reason} ->
+        {:error, {:workspace_remote_command_exit, worker_host, reason}}
+
       nil ->
         Task.shutdown(task, :brutal_kill)
-        {:error, {:workspace_hook_timeout, "remote_command", timeout_ms}}
+        {:error, {:workspace_remote_command_timeout, worker_host, timeout_ms}}
     end
   end
 

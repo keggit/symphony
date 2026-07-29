@@ -297,29 +297,43 @@ defmodule SymphonyElixir.CoreTest do
     issue_id = "issue-2"
     issue_identifier = "MT-556"
     workspace = Path.join(test_root, issue_identifier)
+    stopped_marker = Path.join(test_root, "worker-stopped")
+    hook_marker = Path.join(test_root, "before-remove-ran")
 
     try do
       write_workflow_file!(Workflow.workflow_file_path(),
         workspace_root: test_root,
         tracker_active_states: ["Todo", "In Progress", "In Review"],
-        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"]
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
+        hook_before_remove: """
+        test -f "#{stopped_marker}" && printf 'hook-ran' > "#{hook_marker}"
+        """
       )
 
       File.mkdir_p!(test_root)
       File.mkdir_p!(workspace)
 
-      agent_pid =
-        spawn(fn ->
+      test_pid = self()
+
+      {:ok, agent_pid} =
+        Task.Supervisor.start_child(SymphonyElixir.TaskSupervisor, fn ->
+          Process.flag(:trap_exit, true)
+          send(test_pid, {:worker_started, self()})
+
           receive do
-            :stop -> :ok
+            {:EXIT, _from, :shutdown} ->
+              File.write!(stopped_marker, "stopped")
           end
         end)
+
+      assert_receive {:worker_started, ^agent_pid}
+      agent_ref = Process.monitor(agent_pid)
 
       state = %Orchestrator.State{
         running: %{
           issue_id => %{
             pid: agent_pid,
-            ref: nil,
+            ref: agent_ref,
             identifier: issue_identifier,
             issue: %Issue{id: issue_id, state: "In Progress", identifier: issue_identifier},
             started_at: DateTime.utc_now()
@@ -344,7 +358,165 @@ defmodule SymphonyElixir.CoreTest do
       refute Map.has_key?(updated_state.running, issue_id)
       refute MapSet.member?(updated_state.claimed, issue_id)
       refute Process.alive?(agent_pid)
+      assert File.read!(stopped_marker) == "stopped"
+      assert File.read!(hook_marker) == "hook-ran"
       refute File.exists?(workspace)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "terminal cleanup failure is retained and retried on blocked reconciliation" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-terminal-cleanup-retry-#{System.unique_integer([:positive])}"
+      )
+
+    issue_id = "issue-cleanup-retry"
+    issue_identifier = "MT-556-RETRY"
+    workspace = Path.join(test_root, issue_identifier)
+    renamed_workspace = Path.join(test_root, "MT-556-RENAMED")
+    allow_cleanup_marker = Path.join(test_root, "allow-cleanup")
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: test_root,
+        tracker_active_states: ["Todo", "In Progress", "In Review"],
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
+        hook_before_remove: """
+        if [ ! -f "#{allow_cleanup_marker}" ]; then
+          echo cleanup-blocked
+          exit 17
+        fi
+        """
+      )
+
+      File.mkdir_p!(workspace)
+
+      {:ok, agent_pid} =
+        Task.Supervisor.start_child(SymphonyElixir.TaskSupervisor, fn ->
+          Process.sleep(:infinity)
+        end)
+
+      agent_ref = Process.monitor(agent_pid)
+
+      state = %Orchestrator.State{
+        running: %{
+          issue_id => %{
+            pid: agent_pid,
+            ref: agent_ref,
+            identifier: issue_identifier,
+            issue: %Issue{id: issue_id, state: "In Progress", identifier: issue_identifier},
+            started_at: DateTime.utc_now()
+          }
+        },
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: issue_identifier,
+        state: "Closed",
+        title: "Done after cleanup retry",
+        description: "Cleanup should remain claimed until it succeeds",
+        labels: []
+      }
+
+      blocked_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+      refute Process.alive?(agent_pid)
+      refute Map.has_key?(blocked_state.running, issue_id)
+      assert MapSet.member?(blocked_state.claimed, issue_id)
+      assert blocked_state.blocked[issue_id].cleanup_pending
+      assert blocked_state.blocked[issue_id].error =~ "workspace cleanup failed"
+      assert File.exists?(workspace)
+
+      missing_state =
+        Orchestrator.reconcile_missing_blocked_issue_ids_for_test(
+          [issue_id],
+          [],
+          blocked_state
+        )
+
+      assert Map.has_key?(missing_state.blocked, issue_id)
+      assert MapSet.member?(missing_state.claimed, issue_id)
+      assert File.exists?(workspace)
+
+      reopened_issue = %{issue | state: "In Progress"}
+
+      reopened_state =
+        Orchestrator.reconcile_blocked_issue_states_for_test([reopened_issue], blocked_state)
+
+      refute Map.has_key?(reopened_state.blocked, issue_id)
+      refute MapSet.member?(reopened_state.claimed, issue_id)
+      assert File.exists?(workspace)
+
+      File.mkdir_p!(renamed_workspace)
+      File.write!(allow_cleanup_marker, "ready")
+
+      renamed_terminal_issue = %{issue | identifier: "MT-556-RENAMED"}
+
+      cleaned_state =
+        Orchestrator.reconcile_blocked_issue_states_for_test(
+          [renamed_terminal_issue],
+          missing_state
+        )
+
+      refute Map.has_key?(cleaned_state.blocked, issue_id)
+      refute MapSet.member?(cleaned_state.claimed, issue_id)
+      refute File.exists?(workspace)
+      assert File.exists?(renamed_workspace)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "terminal retry cleanup uses the original workspace identifier" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-terminal-retry-identifier-#{System.unique_integer([:positive])}"
+      )
+
+    issue_id = "issue-retry-identifier"
+    original_identifier = "MT-ORIGINAL"
+    renamed_identifier = "MT-RENAMED"
+    original_workspace = Path.join(test_root, original_identifier)
+    renamed_workspace = Path.join(test_root, renamed_identifier)
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: test_root,
+        tracker_terminal_states: ["Closed"]
+      )
+
+      File.mkdir_p!(original_workspace)
+      File.mkdir_p!(renamed_workspace)
+
+      state = %Orchestrator.State{
+        claimed: MapSet.new([issue_id]),
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: renamed_identifier,
+        state: "Closed",
+        title: "Renamed terminal issue"
+      }
+
+      updated_state =
+        Orchestrator.handle_retry_issue_lookup_for_test(issue, state, issue_id, 1, %{
+          identifier: original_identifier,
+          worker_host: nil
+        })
+
+      refute MapSet.member?(updated_state.claimed, issue_id)
+      refute File.exists?(original_workspace)
+      assert File.exists?(renamed_workspace)
     after
       File.rm_rf(test_root)
     end
